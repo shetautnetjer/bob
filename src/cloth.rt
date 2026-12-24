@@ -1,0 +1,105 @@
+// One position-based garment step. Work in the same coordinates as the two input parts.
+// Each incident face contributes a spring at each edge. Shared edges get two votes.
+use crate::at::{At, AtMut};
+use crate::conv::Strict;
+use crate::csg::{Grid, tri_box};
+use crate::math::*;
+use crate::mesh::Mesh;
+use crate::lang::point_tri_dist;
+
+#[inline(never)]
+pub fn step(m: &mut Mesh, body: &Mesh, rest: &Mesh, prev: &Mesh, force: V3,
+            gap: Real, reach: Real, stiffness: Real, damping: Real, tether: Real, steps: usize) -> Result<(), String> {
+    let n = m.verts.len();
+    if n == 0 || m.faces.is_empty() || body.faces.is_empty() {
+        return Err(t!("cloth needs garment and body faces").text());
+    }
+    if rest.verts.len() != n || prev.verts.len() != n {
+        return Err(t!("cloth needs matching vertex counts for rest and previous").text());
+    }
+    if !(gap > rl(0.0) && reach >= gap && reach.is_finite()
+         && stiffness >= rl(0.0) && stiffness <= rl(1.0)
+         && tether >= rl(0.0) && tether <= rl(1.0)
+         && damping >= rl(0.0) && damping <= rl(1.0)) {
+        return Err(t!("cloth needs 0 < gap <= reach and stiffness, tether, damping in 0..1").text());
+    }
+    let (vs, ts) = body.tri_mesh();
+    let mut boxes = room(ts.len());
+    let mut faces = room(ts.len());
+    for t in &ts {
+        let a = *vs.at(*t.at(0) as usize);
+        let b = *vs.at(*t.at(1) as usize);
+        let c = *vs.at(*t.at(2) as usize);
+        let normal = b.sub(a).cross(c.sub(a));
+        if normal.len2() > rl(1e-40) {
+            boxes.put(tri_box(a, b, c));
+            faces.put((a, b, c, normal.norm()));
+        }
+    }
+    if faces.is_empty() {
+        return Err(t!("cloth needs nondegenerate body triangles").text());
+    }
+    let mut grid = Grid::new(boxes);
+    let mut near = Vec::new();
+    let mut edges = Vec::new();
+    let mut degree = filled(n, rl(0.0));
+    for f in &m.faces {
+        let mut k = 0;
+        while k < f.len() {
+            let i = *f.at(k) as usize;
+            let j = *f.at(k.plus(1) % f.len()) as usize;
+            let length = rest.verts.at(i).to(*rest.verts.at(j));
+            edges.put((i, j, length));
+            *degree.at_mut(i) += rl(1.0);
+            *degree.at_mut(j) += rl(1.0);
+            k = k.plus(1);
+        }
+    }
+    let mut i = 0;
+    while i < n {
+        let p = *m.verts.at(i);
+        let velocity = p.sub(*prev.verts.at(i)).mul(1.0 - damping);
+        *m.verts.at_mut(i) = p.add(velocity).add(force);
+        i = i.plus(1);
+    }
+    let mut change = filled(n, V3::zero());
+    let mut pass = 0;
+    while pass < steps {
+        for &(u, v, len) in &edges {
+            let d = m.verts.at(v).sub(*m.verts.at(u));
+            let size = d.len();
+            if size > rl(1e-16) {
+                let delta = d.mul(stiffness * 0.5 * (size - len) / size);
+                let left = change.at(u).add(delta);
+                let right = change.at(v).sub(delta);
+                *change.at_mut(u) = left;
+                *change.at_mut(v) = right;
+            }
+        }
+        i = 0;
+        while i < n {
+            let p = m.verts.at(i).add(change.at(i).mul(1.0 / fmax(*degree.at(i), rl(1.0))));
+            let p = p.lerp(*rest.verts.at(i), tether);
+            *change.at_mut(i) = V3::zero();
+            grid.query(p, p, reach, &mut near);
+            let mut best = reach;
+            let mut correction = V3::zero();
+            for k in &near {
+                let (a, b, c, normal) = *faces.at(*k as usize);
+                let distance = point_tri_dist(p, a, b, c);
+                if distance < best {
+                    best = distance;
+                    let signed = p.sub(a).dot(normal);
+                    // Off an open edge, use the true distance instead of treating
+                    // the supporting plane as an infinite collider.
+                    let depth = if signed < rl(0.0) { gap - signed } else { gap - distance };
+                    correction = normal.mul(fmax(rl(0.0), depth));
+                }
+            }
+            *m.verts.at_mut(i) = p.add(correction);
+            i = i.plus(1);
+        }
+        pass = pass.plus(1);
+    }
+    Ok(())
+}

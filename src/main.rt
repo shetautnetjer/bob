@@ -50,6 +50,7 @@ mod anim;
 mod at;
 mod conv;
 mod cli;
+mod cloth;
 mod csg;
 mod decimate;
 mod export;

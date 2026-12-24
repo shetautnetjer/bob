@@ -2403,12 +2403,19 @@ impl Interp {
             Expr::Call(name, args, kwargs, at, what) => {
                 let mark = self.scene.used.len();
                 let mut pos = room(args.len());
+                // A directly named collider is sampled, not consumed by the garment.
+                let cloth = is(name, "cloth");
                 for a in args {
+                    let before = self.scene.used.len();
+                    let collider = cloth && pos.len() == 1 && matches!(a, Expr::Name(_));
                     pos.put(self.eval(a)?);
+                    if collider { self.unuse(before); }
                 }
                 let mut kw = room(kwargs.len());
                 for (k, alias, v) in kwargs {
+                    let before = self.scene.used.len();
                     kw.put((k.as_str(), *alias, self.eval(v)?));
+                    if cloth && is(k, "body") && matches!(v, Expr::Name(_)) { self.unuse(before); }
                 }
                 // A part that is only measured is still shown and written.
                 if self.scene.used.len() > mark && among(name, " volume bbox section clearance print ") {
@@ -3491,7 +3498,7 @@ impl Interp {
     /// The operations that take a part first and give back a changed part.
     /// An operation on the mesh in the first argument; None if `name` is not one.
     fn part_op(&mut self, name: &str, a: &mut Args) -> Result<Option<BoxMesh>, String> {
-        let k: u8 = match which(name, "move translate rot rotate scale mirror remesh array radial bevel chamfer fillet shell solidify hollow inset offset subsurf subdivide align align_z0 on mat material color shader deform bisect decimate lod fur hair") {
+        let k: u8 = match which(name, "move translate rot rotate scale mirror remesh array radial bevel chamfer fillet shell solidify hollow inset offset subsurf subdivide align align_z0 on mat material color shader deform bisect decimate lod fur hair cloth") {
             /* move translate */ 0 | 1 => 0,
             /* rot rotate */ 2 | 3 => 1,
             /* scale */ 4 => 2,
@@ -3516,6 +3523,7 @@ impl Interp {
             /* bisect */ 27 => 19,
             /* decimate lod */ 28 | 29 => 22,
             /* fur hair */ 30 | 31 => 23,
+            /* cloth */ 32 => 24,
             _ => return Ok(None),
         };
         let mut m = a.base(w!("part"))?;
@@ -3679,6 +3687,20 @@ impl Interp {
             }
             23 => {
                 fur(&mut m.mat, a);
+                m
+            }
+            24 => {
+                let body = a.mesh(1, w!("body"))?;
+                let rest = if a.kw(w!("rest")).is_some() { a.mesh(99, w!("rest"))? } else { m.dup() };
+                let previous = if a.kw(w!("previous")).is_some() { a.mesh(99, w!("previous"))? } else { m.dup() };
+                let gap = a.num(99, w!("gap"), rl(0.003));
+                let reach = a.num(99, w!("reach"), gap * 4.0);
+                let stiffness = a.num(99, w!("stiffness"), rl(0.8));
+                let damping = a.num(99, w!("damping"), rl(0.1));
+                let tether = a.num(99, w!("tether"), rl(0.0));
+                let force = a.vec3(99, w!("drift"), V3::zero());
+                let steps = count_of(a, 99, w!("steps"), rl(5.0), 1.0, 32.0)?;
+                crate::cloth::step(&mut m, &body, &rest, &previous, force, gap, reach, stiffness, damping, tether, steps)?;
                 m
             }
             21 => ops::remesh(&m, a.num(1, w!("voxel_size"), rl(0.0)), &mut self.scene.warn)?,
